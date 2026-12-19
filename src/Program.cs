@@ -12,11 +12,10 @@ public static class Program
     {
         try
         {
-            // Since System.CommandLine doesn't support name-less args: Check if the first arg looks like a directory and go
-            // straight to upload if it does
+            // Keep the workspace shorthand on the same parser so upload flags aren't ignored.
             if (args.Length > 0 && new DirectoryInfo(args[0]).Exists)
             {
-                return UploadCommand.UploadWorkspace(new DirectoryInfo(args[0]), null).GetAwaiter().GetResult();
+                args = ["upload", "--workspace", .. args];
             }
 
             if (args.Length == 0)
@@ -50,6 +49,16 @@ public static class Program
                     "The ID of the workshop item to update. If this is not specified, we'll look for mod_id.txt in the workspace. If it is also not present, a new item is created."
             };
 
+            Option<bool> skipPreviewOption = new("--skip-preview")
+            {
+                Description = "Keep the existing Workshop thumbnail. Requires --id or mod_id.txt."
+            };
+
+            Option<bool> prunePreviewsOption = new("--prune-previews")
+            {
+                Description = "Remove additional Workshop images missing from the local previews directory."
+            };
+
             Option<DirectoryInfo> statusWorkspaceOption = new("--workspace", "-w")
             {
                 Description = "The directory of the workspace whose upload you want the review status of.",
@@ -75,7 +84,11 @@ public static class Program
             Command uploadCommand = new("upload", "Upload a new mod or update a mod to the Steam Workshop.");
             uploadCommand.Options.Add(uploadWorkspaceOption);
             uploadCommand.Options.Add(uploadItemIdOption);
-            uploadCommand.SetAction(p => UploadCommand.UploadWorkspace(p.GetRequiredValue(uploadWorkspaceOption), p.GetValue(uploadItemIdOption)));
+            uploadCommand.Options.Add(skipPreviewOption);
+            uploadCommand.Options.Add(prunePreviewsOption);
+            uploadCommand.SetAction(p => UploadCommand.UploadWorkspace(
+                p.GetRequiredValue(uploadWorkspaceOption), p.GetValue(uploadItemIdOption),
+                p.GetValue(skipPreviewOption), p.GetValue(prunePreviewsOption)));
 
             Command removeCommand = new("remove",
                 "Remove the mod from the workshop. Your local workspace will be unaffected.");

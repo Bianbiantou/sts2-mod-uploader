@@ -11,13 +11,16 @@
 * content       -- Where you should place the mod files to be uploaded to Steam Workshop.
                    This should be at least a JSON file, and probably a PCK & DLL.
 
-* previews      -- Additional preview images, shown alongside image.png. Optional.
-                   Must be less than 1MB. Missing images are removed from the backend,
-                   keyed by filename.
-                   If this directory is not present, all previews will remain unchanged.
+* previews      -- Optional additional images under 1 MB, added or updated by filename.
+                   Missing images are kept unless you pass `--prune-previews` with this
+                   directory present. An empty directory with that flag clears all named
+                   additional images. An absent directory leaves previews unchanged.
 
-* image.png     -- The image shown in the Steam Workshop. Required. Replace with your own!
-                   Must be less than 1MB.
+* image.gif or image.png -- Main Workshop thumbnail under 1 MB. Required for new items.
+                   GIF takes priority and is sent unchanged, including animation frames.
+                   For updates, use `upload -w MyMod --skip-preview` with `mod_id.txt`
+                   or `--id` to keep the current thumbnail without either file.
+                   Additional images are handled separately.
 
 * README.md     -- This readme document
 

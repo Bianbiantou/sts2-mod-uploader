@@ -17,10 +17,11 @@ public static class UploadCommand
     {
         public required List<ulong> dependencies;
         public required List<EUGCContentDescriptorID> contentDescriptors;
-        public required List<AdditionalPreview> previews;
+        public required List<AdditionalPreview>? previews;
     }
     
-    public static async Task<int> UploadWorkspace(DirectoryInfo workspaceDirectory, ulong? itemIdArg)
+    public static async Task<int> UploadWorkspace(DirectoryInfo workspaceDirectory, ulong? itemIdArg,
+        bool skipPreview = false, bool prunePreviews = false)
     {
         if (!workspaceDirectory.Exists)
         {
@@ -29,13 +30,6 @@ public static class UploadCommand
         }
         
         // First, do some validation of what is in the directory.
-        FileInfo imageFileInfo = new FileInfo(Path.Combine(workspaceDirectory.FullName, "image.png"));
-        if (!imageFileInfo.Exists)
-        {
-            Log.Error("There is no file named image.png in the workspace!");
-            return 1;
-        }
-
         DirectoryInfo contentDirectoryInfo = new DirectoryInfo(Path.Combine(workspaceDirectory.FullName, "content"));
         if (!contentDirectoryInfo.Exists)
         {
@@ -120,6 +114,32 @@ public static class UploadCommand
             }
 
             modIdTxt = modId;
+        }
+
+        FileInfo? imageFileInfo = null;
+        if (skipPreview)
+        {
+            if (itemIdArg == null && modIdTxt == null)
+            {
+                Log.Error("--skip-preview requires an existing Workshop item (--id or mod_id.txt). New items require image.gif or image.png.");
+                return 1;
+            }
+            Log.Info("Keeping the existing Workshop thumbnail (--skip-preview).");
+        }
+        else
+        {
+            // Prefer a supplied GIF over the PNG included in the workspace template.
+            imageFileInfo = new FileInfo(Path.Combine(workspaceDirectory.FullName, "image.gif"));
+            if (!imageFileInfo.Exists)
+            {
+                imageFileInfo = new FileInfo(Path.Combine(workspaceDirectory.FullName, "image.png"));
+            }
+            if (!imageFileInfo.Exists)
+            {
+                Log.Error("No image.gif or image.png in the workspace. Use --skip-preview to keep an existing Workshop thumbnail.");
+                return 1;
+            }
+            Log.Info($"Updating the Workshop thumbnail from {imageFileInfo.Name}.");
         }
 
         FileInfo descriptionFile = new(Path.Combine(workspaceDirectory.FullName, "description.txt"));
@@ -294,12 +314,13 @@ public static class UploadCommand
             Log.Warn("Failed to upload content!");
         }
 
-        if (!SteamUGC.SetItemPreview(updateHandle, imageFileInfo.FullName))
+        if (imageFileInfo != null && !SteamUGC.SetItemPreview(updateHandle, imageFileInfo.FullName))
         {
-            Log.Warn("Failed to set preview image!");
+            Log.Error($"Failed to set the Workshop thumbnail from {imageFileInfo.Name}. No update submitted. Retry with --id {workshopItem.m_PublishedFileId}.");
+            return 1;
         }
 
-        UpdatePreviews(updateHandle, workspaceDirectory, existingDetails.Value);
+        UpdatePreviews(updateHandle, workspaceDirectory, existingDetails.Value, prunePreviews);
 
         SteamAPICall_t updateItemCall = SteamUGC.SubmitItemUpdate(updateHandle, modConfig.changeNote ?? "");
         using SteamCallResult<SubmitItemUpdateResult_t> updateItemCallResult = new(updateItemCall);
@@ -329,6 +350,10 @@ public static class UploadCommand
             return 1;
         }
         
+        Log.Info(imageFileInfo == null
+            ? "Workshop thumbnail preserved (--skip-preview)."
+            : $"Workshop thumbnail updated from {imageFileInfo.Name}.");
+
         // Only reconcile required items when workshop.json explicitly lists "dependencies".
         // If the key is omitted (null), leave the item's existing required items untouched.
         // Otherwise an upload from a workflow that doesn't track dependencies (or one that
@@ -399,39 +424,62 @@ public static class UploadCommand
         return succeeded;
     }
 
-    private static void UpdatePreviews(UGCUpdateHandle_t handle, DirectoryInfo workspaceDirectory, WorkshopItemDetails existingDetails)
+    private static void UpdatePreviews(UGCUpdateHandle_t handle, DirectoryInfo workspaceDirectory,
+        WorkshopItemDetails existingDetails, bool prunePreviews)
     {
         DirectoryInfo previewsDirectory = new DirectoryInfo(Path.Combine(workspaceDirectory.FullName, "previews"));
         if (!previewsDirectory.Exists) return;
         
-        Dictionary<string, int> fileToIndex = [];
+        if (existingDetails.previews == null)
+        {
+            Log.Warn("Could not read all additional previews. Leaving them unchanged.");
+            return;
+        }
+
+        Dictionary<string, int> fileToIndex = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < existingDetails.previews.Count; i++)
         {
-            fileToIndex[existingDetails.previews[i].originalName] = i;
+            AdditionalPreview preview = existingDetails.previews[i];
+            if (preview.type != EItemPreviewType.k_EItemPreviewType_Image || string.IsNullOrWhiteSpace(preview.originalName))
+                continue;
+
+            if (!fileToIndex.TryAdd(preview.originalName, i))
+            {
+                Log.Warn($"Duplicate Workshop image name '{preview.originalName}'. Leaving additional previews unchanged.");
+                return;
+            }
         }
 
         foreach (FileInfo fileInfo in previewsDirectory.GetFiles())
         {
-            if (fileToIndex.TryGetValue(fileInfo.Name, out int existingIndex))
+            bool success;
+            if (fileToIndex.Remove(fileInfo.Name, out int existingIndex))
             {
-                SteamUGC.UpdateItemPreviewFile(handle, (uint)existingIndex, fileInfo.FullName);
-                
-                // Remove files from the dict as they are updated. At the end, we'll remove all the remaining files
-                // from the backend.
-                fileToIndex.Remove(fileInfo.Name);
+                success = SteamUGC.UpdateItemPreviewFile(handle, (uint)existingIndex, fileInfo.FullName);
             }
             else
             {
                 Log.Info($"Adding new preview file: {fileInfo.FullName}");
-                SteamUGC.AddItemPreviewFile(handle, fileInfo.FullName, EItemPreviewType.k_EItemPreviewType_Image);
+                success = SteamUGC.AddItemPreviewFile(handle, fileInfo.FullName, EItemPreviewType.k_EItemPreviewType_Image);
+            }
+            if (!success)
+            {
+                Log.Warn($"Failed to sync {fileInfo.Name}. No additional previews will be removed.");
+                prunePreviews = false;
             }
         }
 
-        foreach (KeyValuePair<string, int> pair in fileToIndex)
+        // A local folder can be incomplete. Only delete on explicit request, highest index first.
+        if (!prunePreviews) return;
+        foreach (KeyValuePair<string, int> pair in fileToIndex.OrderByDescending(pair => pair.Value))
         {
             Log.Info($"Removing preview file: {pair.Key}");
-            SteamUGC.RemoveItemPreview(handle, (uint)pair.Value);
+            if (!SteamUGC.RemoveItemPreview(handle, (uint)pair.Value))
+            {
+                Log.Warn($"Failed to remove {pair.Key}. Stopping preview removal.");
+                break;
+            }
         }
     }
 
@@ -478,7 +526,7 @@ public static class UploadCommand
             // These are only populated in the query results if we explicitly request them.
             // Children means dependencies in this case
             SteamUGC.SetReturnChildren(handle, true);
-            SteamUGC.SetReturnAdditionalPreviews(handle, true);
+            bool requestedPreviews = SteamUGC.SetReturnAdditionalPreviews(handle, true);
 
             SteamAPICall_t call = SteamUGC.SendQueryUGCRequest(handle);
             using SteamCallResult<SteamUGCQueryCompleted_t> callResult = new(call);
@@ -538,6 +586,12 @@ public static class UploadCommand
                 result.contentDescriptors.Add(contentDescriptors[i]);
             }
 
+            if (!requestedPreviews)
+            {
+                result.previews = null;
+                return result;
+            }
+
             uint previewCount = SteamUGC.GetQueryUGCNumAdditionalPreviews(handle, 0);
             for (int i = 0; i < previewCount; i++)
             {
@@ -551,7 +605,9 @@ public static class UploadCommand
                 
                 if (!gotPreview)
                 {
-                    Log.Error("GetQueryUGCAdditionalPreview failed! This is likely a bug in the ModUploader.");
+                    // A partial list would make the remaining Steam indices unsafe to use.
+                    result.previews = null;
+                    break;
                 }
                 
                 result.previews.Add(new AdditionalPreview
